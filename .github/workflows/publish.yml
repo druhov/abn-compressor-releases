@@ -1,0 +1,64 @@
+name: Publish signed installer
+
+on:
+  push:
+    branches: ['publish/v*.*.*']
+
+permissions:
+  contents: write
+
+concurrency:
+  group: public-windows-release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Validate signed package and publish to the main commit
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME#publish/}"
+          [[ "$tag" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
+          base="$(git rev-parse HEAD^)"
+          test "$base" = "$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)"
+          file="abn-compressor-${tag#v}-win-x64-setup.exe"
+          test "$(git diff --name-only HEAD^ HEAD | sort)" = "$(printf '%s\n' "$file" notes.md update.json | sort)"
+          node --input-type=module - "$tag" "$file" <<'NODE'
+          import { readFileSync } from "node:fs";
+          import { createHash, createPublicKey, verify } from "node:crypto";
+          import assert from "node:assert/strict";
+          const [tag, name] = process.argv.slice(2);
+          const m = JSON.parse(readFileSync("update.json", "utf8"));
+          const installer = readFileSync(name);
+          assert.equal(tag, "v" + m.version);
+          assert.equal(installer.length, m.size);
+          assert.equal(createHash("sha256").update(installer).digest("hex"), m.sha256);
+          const key = createPublicKey({key: Buffer.from("MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEk9PemDMsMX37fDrdh+P6Xl58LcZra3yWoaImw/TtyjoTgsrzZWTR5YTPoMQG90n7xcWlVC4Rd+DveR50QBLoeA==", "base64"), type: "spki", format: "der"});
+          const data = Buffer.from([tag, name, m.size, m.sha256].join("\n"));
+          assert(verify("sha256", data, { key, dsaEncoding: "ieee-p1363" }, Buffer.from(m.signature, "base64")));
+          NODE
+          # The release tag points to main, so GitHub source archives contain no installer payload.
+          prev="$(gh release list --exclude-drafts --exclude-pre-releases --limit 1 --json tagName --jq '.[0].tagName // empty')"
+          if [ -n "$prev" ]; then
+            test "$prev" != "$tag"
+            test "$(printf '%s\n' "$prev" "$tag" | sort -V | tail -1)" = "$tag"
+          fi
+          gh release create "$tag" "$file" update.json --target "$base" --latest \
+            --title "abn-compressor $tag" --notes-file notes.md
+      - name: Remove only the temporary delivery branch
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/$GITHUB_REF_NAME" --jq .object.sha)" = "$GITHUB_SHA"
+          gh api --method DELETE "repos/$GITHUB_REPOSITORY/git/refs/heads/$GITHUB_REF_NAME"
