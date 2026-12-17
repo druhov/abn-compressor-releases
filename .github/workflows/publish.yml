@@ -3,6 +3,12 @@ name: Publish signed installer
 on:
   push:
     branches: ['publish/v*.*.*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Resume a signed delivery, e.g. v0.2.0
+        type: string
+        required: true
 
 permissions:
   contents: write
@@ -15,9 +21,12 @@ jobs:
   release:
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    env:
+      DELIVERY: ${{ github.event_name == 'workflow_dispatch' && format('publish/{0}', inputs.tag) || github.ref_name }}
     steps:
       - uses: actions/checkout@v5
         with:
+          ref: ${{ github.event_name == 'push' && github.sha || env.DELIVERY }}
           fetch-depth: 2
           persist-credentials: false
       - name: Validate signed package and publish to the main commit
@@ -26,17 +35,22 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          tag="${GITHUB_REF_NAME#publish/}"
+          tag="${DELIVERY#publish/}"
           [[ "$tag" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
           base="$(git rev-parse HEAD^)"
-          test "$base" = "$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)"
+          # main may have advanced since a failed delivery. Its parent must still be a public main commit.
+          test "$base" = "$(gh api "repos/$GITHUB_REPOSITORY/compare/$base...main" --jq .merge_base_commit.sha)"
+          test "$(git rev-parse HEAD)" = "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/$DELIVERY" --jq .object.sha)"
           file="abn-compressor-${tag#v}-win-x64-setup.exe"
           test "$(git diff --name-only HEAD^ HEAD | sort)" = "$(printf '%s\n' "$file" notes.md update.json | sort)"
-          node --input-type=module - "$tag" "$file" <<'NODE'
+          for asset in "$file" notes.md update.json; do test -f "$asset" && test ! -L "$asset" || exit 1; done
+          node --input-type=module - "$tag" "$file" "$base" <<'NODE'
           import { readFileSync } from "node:fs";
           import { createHash, createPublicKey, verify } from "node:crypto";
+          import { execFileSync } from "node:child_process";
+          import { setTimeout as wait } from "node:timers/promises";
           import assert from "node:assert/strict";
-          const [tag, name] = process.argv.slice(2);
+          const [tag, name, base] = process.argv.slice(2);
           const m = JSON.parse(readFileSync("update.json", "utf8"));
           const installer = readFileSync(name);
           assert.equal(tag, "v" + m.version);
@@ -45,20 +59,61 @@ jobs:
           const key = createPublicKey({key: Buffer.from("MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEk9PemDMsMX37fDrdh+P6Xl58LcZra3yWoaImw/TtyjoTgsrzZWTR5YTPoMQG90n7xcWlVC4Rd+DveR50QBLoeA==", "base64"), type: "spki", format: "der"});
           const data = Buffer.from([tag, name, m.size, m.sha256].join("\n"));
           assert(verify("sha256", data, { key, dsaEncoding: "ieee-p1363" }, Buffer.from(m.signature, "base64")));
+
+          // A 5xx can arrive after GitHub has created the draft. Resume only our draft.
+          const gh = (...args) => execFileSync("gh", args, { encoding: "utf8", maxBuffer: 8 * 1024 * 1024 });
+          const api = "repos/" + process.env.GITHUB_REPOSITORY + "/releases";
+          const title = "abn-compressor " + tag;
+          const files = new Map([[name, m.sha256], ["update.json", createHash("sha256").update(readFileSync("update.json")).digest("hex")]]);
+          function getRelease() {
+            const list = JSON.parse(gh("api", api + "?per_page=100"));
+            const matches = list.filter(r => r.tag_name === tag);
+            assert(matches.length <= 1, "Duplicate release");
+            const release = matches[0];
+            if (release) {
+              assert.equal(release.target_commitish, base);
+              assert.equal(release.name, title);
+              assert(!release.prerelease && release.assets.every(a => files.has(a.name)));
+            }
+            return release;
+          }
+          const matches = asset => asset?.state === "uploaded" && asset.digest === "sha256:" + files.get(asset.name);
+          function publish() {
+            const latest = JSON.parse(gh("release", "list", "--exclude-drafts", "--exclude-pre-releases", "--limit", "1", "--json", "tagName"))[0]?.tagName;
+            if (latest) assert(tag.localeCompare(latest, "en", { numeric: true }) >= 0, "Refusing rollback");
+            let release = getRelease();
+            if (!release) {
+              gh("release", "create", tag, "--draft", "--target", base, "--title", title, "--notes-file", "notes.md");
+              release = getRelease();
+            }
+            if (release.draft) {
+              for (const file of files.keys()) {
+                const asset = release.assets.find(a => a.name === file);
+                if (matches(asset)) continue;
+                assert(!asset || asset.state === "starter", "Draft contains different bytes");
+                gh("release", "upload", tag, file, ...(asset ? ["--clobber"] : []));
+              }
+              release = getRelease();
+            }
+            assert(release.assets.length === files.size && release.assets.every(matches), "Unexpected uploaded assets");
+            if (release.draft) gh("release", "edit", tag, "--draft=false", "--latest", "--notes-file", "notes.md");
+            assert.equal(getRelease().draft, false);
+            console.log("Published and verified", tag, m.sha256);
+          }
+          for (let attempt = 0; ; attempt++) {
+            try { publish(); break; }
+            catch (e) {
+              if (attempt === 3 || e.code === "ERR_ASSERTION") throw e;
+              console.warn("GitHub request failed. Checking the draft again.");
+              await wait(5000 * (attempt + 1));
+            }
+          }
           NODE
-          # The release tag points to main, so GitHub source archives contain no installer payload.
-          prev="$(gh release list --exclude-drafts --exclude-pre-releases --limit 1 --json tagName --jq '.[0].tagName // empty')"
-          if [ -n "$prev" ]; then
-            test "$prev" != "$tag"
-            test "$(printf '%s\n' "$prev" "$tag" | sort -V | tail -1)" = "$tag"
-          fi
-          gh release create "$tag" "$file" update.json --target "$base" --latest \
-            --title "abn-compressor $tag" --notes-file notes.md
       - name: Remove only the temporary delivery branch
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/$GITHUB_REF_NAME" --jq .object.sha)" = "$GITHUB_SHA"
-          gh api --method DELETE "repos/$GITHUB_REPOSITORY/git/refs/heads/$GITHUB_REF_NAME"
+          test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/$DELIVERY" --jq .object.sha)" = "$(git rev-parse HEAD)"
+          gh api --method DELETE "repos/$GITHUB_REPOSITORY/git/refs/heads/$DELIVERY"
