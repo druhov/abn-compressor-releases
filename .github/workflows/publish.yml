@@ -42,29 +42,52 @@ jobs:
           test "$base" = "$(gh api "repos/$GITHUB_REPOSITORY/compare/$base...main" --jq .merge_base_commit.sha)"
           test "$(git rev-parse HEAD)" = "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/$DELIVERY" --jq .object.sha)"
           file="abn-compressor-${tag#v}-win-x64-setup.exe"
-          test "$(git diff --name-only HEAD^ HEAD | sort)" = "$(printf '%s\n' "$file" notes.md update.json | sort)"
-          for asset in "$file" notes.md update.json; do test -f "$asset" && test ! -L "$asset" || exit 1; done
-          node --input-type=module - "$tag" "$file" "$base" <<'NODE'
+          assets=("$file" notes.md update.json)
+          bundle=""
+          # Only the first two public releases predate the signed update bundle.
+          if [[ "$tag" != v0.2.0 && "$tag" != v0.3.0 ]]; then
+            bundle="abn-compressor-${tag#v}-win-x64.update"
+            assets+=("$bundle")
+          fi
+          test "$(git diff --name-only HEAD^ HEAD | sort)" = "$(printf '%s\n' "${assets[@]}" | sort)"
+          for asset in "${assets[@]}"; do test -f "$asset" && test ! -L "$asset" || exit 1; done
+          node --input-type=module - "$tag" "$file" "$base" "$bundle" <<'NODE'
           import { readFileSync } from "node:fs";
           import { createHash, createPublicKey, verify } from "node:crypto";
           import { execFileSync } from "node:child_process";
           import { setTimeout as wait } from "node:timers/promises";
           import assert from "node:assert/strict";
-          const [tag, name, base] = process.argv.slice(2);
-          const m = JSON.parse(readFileSync("update.json", "utf8"));
-          const installer = readFileSync(name);
+          const [tag, name, base, bundleName] = process.argv.slice(2);
+          const manifest = readFileSync("update.json");
+          assert(manifest.length <= 16384);
+          const m = JSON.parse(manifest.toString("utf8"));
           assert.equal(tag, "v" + m.version);
-          assert.equal(installer.length, m.size);
-          assert.equal(createHash("sha256").update(installer).digest("hex"), m.sha256);
+          const digest = bytes => createHash("sha256").update(bytes).digest("hex");
+          const files = new Map([["update.json", digest(manifest)]]);
           const key = createPublicKey({key: Buffer.from("MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEk9PemDMsMX37fDrdh+P6Xl58LcZra3yWoaImw/TtyjoTgsrzZWTR5YTPoMQG90n7xcWlVC4Rd+DveR50QBLoeA==", "base64"), type: "spki", format: "der"});
-          const data = Buffer.from([tag, name, m.size, m.sha256].join("\n"));
-          assert(verify("sha256", data, { key, dsaEncoding: "ieee-p1363" }, Buffer.from(m.signature, "base64")));
+          function verifyAsset(file, meta, ...extra) {
+            const bytes = readFileSync(file);
+            assert(bytes.length > 0 && bytes.length < 100 * 1024 * 1024);
+            assert.equal(bytes.length, meta.size);
+            assert.equal(digest(bytes), meta.sha256);
+            const signed = Buffer.from([tag, file, meta.size, meta.sha256, ...extra].join("\n"));
+            assert(verify("sha256", signed, { key, dsaEncoding: "ieee-p1363" }, Buffer.from(meta.signature, "base64")));
+            files.set(file, meta.sha256);
+            return bytes;
+          }
+          verifyAsset(name, m);
+          if (bundleName) {
+            const b = m.bundle;
+            assert(Number.isSafeInteger(b.indexSize) && b.indexSize > 0 && b.indexSize < 1024 * 1024 && b.indexSize < b.size);
+            const index = verifyAsset(bundleName, b, b.indexSize, b.indexSha256).subarray(0, b.indexSize);
+            assert.equal(digest(index), b.indexSha256);
+            assert.equal(JSON.parse(index.toString("utf8")).version, m.version);
+          } else assert.equal(m.bundle, undefined);
 
           // A 5xx can arrive after GitHub has created the draft. Resume only our draft.
           const gh = (...args) => execFileSync("gh", args, { encoding: "utf8", maxBuffer: 8 * 1024 * 1024 });
           const api = "repos/" + process.env.GITHUB_REPOSITORY + "/releases";
           const title = "abn-compressor " + tag;
-          const files = new Map([[name, m.sha256], ["update.json", createHash("sha256").update(readFileSync("update.json")).digest("hex")]]);
           function getRelease() {
             const list = JSON.parse(gh("api", api + "?per_page=100"));
             const matches = list.filter(r => r.tag_name === tag);
